@@ -1,11 +1,11 @@
 use bytemuck::*;
 //use eframe::egui;
 use eframe::wgpu;
-use std::sync::Arc;
-//use wgpu::util::DeviceExt;
-//use egui_wgpu::WgpuSetup;
-//use eframe::Renderer;
-//use egui_wgpu::Renderer;
+
+use std::sync::{
+    atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
+    Arc,
+};
 
 // Ez kényszeríti a Rustot, hogy figyelje a shader fájlt
 const WGSL_CODE: &str = include_str!("gridpoints.wgsl");
@@ -49,13 +49,119 @@ fn main() -> eframe::Result<()> {
 }
 
 
+pub const MODE_STOPPED: u8 = 0;
+pub const MODE_RUNNING: u8 = 1;
+pub const MODE_SINGLE_STEP: u8 = 2;
+
+pub struct SharedSimState {
+    pub mode: AtomicU8,                 // 0 = Áll, 1 = Folyamatos, 2 = 1 lépés
+    pub target_z: AtomicU32,            // Aktuális Z-sík
+    pub slice_requested: AtomicBool,    // UI kéri a következő élő Z-szeletet
+    pub slice_ready: AtomicBool,        // GPU -> UI: megérkezett a Z-szelet a buffer_data-ba!
+    pub checkpoint_reached: AtomicBool, // Elérte a 10k határt (mentésre vár)
+    pub full_data_updated: AtomicBool,  // Megálláskor jelzi a UI-nak: friss a teljes 3D adat!
+    pub has_error: AtomicBool,          // GPU hiba történt (err1/err2 != 0)
+}
+
+impl SharedSimState {
+    pub fn new(initial_z: u32) -> Arc<Self> {
+        Arc::new(Self {
+            mode: AtomicU8::new(MODE_STOPPED),
+            target_z: AtomicU32::new(initial_z),
+            slice_requested: AtomicBool::new(false),
+            slice_ready: AtomicBool::new(false),
+            checkpoint_reached: AtomicBool::new(false),
+            full_data_updated: AtomicBool::new(false),
+            has_error: AtomicBool::new(false),
+        })
+    }
+}
+
+fn start_compute_thread( gpu_interface: Arc<std::sync::Mutex<GpuInterface>>, shared: Arc<SharedSimState>, ctx: egui::Context) {
+    std::thread::spawn(move || {
+        let sub_batches = 1; // 5 darab csomag
+        let sub_steps = 1; // 2-es csomag
+
+        loop {
+            let mode = shared.mode.load(Ordering::Acquire);
+
+            // 1. ÁLLÓ HELYZET: Nem terheljük a CPU-t és a GPU-t sem
+            if mode == MODE_STOPPED {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                continue;
+            }
+
+            // 2. HA VAN KÉSZ Z-SZELET, MEGVÁRJUK, AMÍG A UI ÁTVESZI (1-2 ms),
+            // így a UI azonnal, várakozás nélkül zárolhatja a gpu_interface-t!
+            if mode == MODE_RUNNING && shared.slice_ready.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
+            }
+
+            if let Ok(mut sim) = gpu_interface.lock() {
+                let current = sim.dims_data.step_index;
+
+                sim.write_dims();
+                let mut planned_steps = 0u32;
+                let total_target = if mode == MODE_SINGLE_STEP { 1 } else { sub_batches * sub_steps };
+                while planned_steps < total_target {
+                    let virtual_step = current + planned_steps;
+                    let rem_to_10k = 10_000 - (virtual_step % 10_000);
+                    let rem_in_batch = total_target - planned_steps;
+                    let steps = sub_steps.min(rem_to_10k).min(rem_in_batch);
+                    if steps == 0 {break;}
+                    planned_steps += steps;
+                    sim.enqueue_steps_no_wait(steps);
+                }
+                let error_occurred = sim.sync_and_read_status();                // 2. GPU FUTTATÁS (0 PCIe forgalom)
+                let new_step = sim.dims_data.step_index;
+
+                //let error_occurred = sim.step_n_gpu_only(steps_to_run); // set also sim.dims_data (step_index, err1,err2)
+                // Ellenőrizzük, hogy meg kell-e állni most:
+                let updated_mode = shared.mode.load(Ordering::Acquire); // Közben a UI is állíthatta STOPPED-ra!
+                let hit_10k = (new_step > current) && (new_step % 10_000 == 0);
+                let must_stop = error_occurred
+                    || updated_mode == MODE_STOPPED
+                    || mode == MODE_SINGLE_STEP
+                    || hit_10k;
+
+                if must_stop {
+                    // --- MEGÁLLÁS -> MINDEN ESETBEN TELJES ADATKIOLVASÁS ---
+                    sim.readback_to_cpu();
+
+                    if error_occurred {
+                        shared.has_error.store(true, Ordering::Release);
+                    }
+                    if hit_10k && !error_occurred && mode != MODE_SINGLE_STEP {
+                        shared.checkpoint_reached.store(true, Ordering::Release);
+                    }
+
+                    // Átállítjuk az állapotot STOPPED-ra, és szólunk a UI-nak, hogy kész a teljes 3D adat
+                    shared.mode.store(MODE_STOPPED, Ordering::Release);
+                    shared.full_data_updated.store(true, Ordering::Release);
+                    shared.slice_requested.store(false, Ordering::Release);
+                    shared.slice_ready.store(false, Ordering::Release);
+                    ctx.request_repaint();
+                } else if shared.slice_requested.swap(false, Ordering::AcqRel) {
+                    // --- FOLYAMATOS FUTÁS ALATTI KÉPFRISSÍTÉSI IGÉNY ---
+                    // Csak a kért Z-szeletet olvassuk ki, és már megy is tovább a következő körre!
+                    let z = shared.target_z.load(Ordering::Relaxed);
+                    sim.readback_z_slice_to_cpu(z);
+                    shared.slice_ready.store(true, Ordering::Release);
+                    ctx.request_repaint();
+                }
+            }
+        }
+    });
+}
+
 
 struct SpacetimeApp {
     pub grid: SpacetimeGrid,
     pub dims_data: GridDimensions,
     pub gpu_interface: Option<std::sync::Arc<std::sync::Mutex<GpuInterface>>>,
-    pub gpu_receiver: Option<std::sync::mpsc::Receiver<bool>>, // Háttérszál visszajelző csatorna
-    pub gpu_in_progress: bool, // true = épp fut a számítás a háttérben, false = szabad a pálya
+    //pub gpu_receiver: Option<std::sync::mpsc::Receiver<bool>>, // Háttérszál visszajelző csatorna
+    //pub gpu_in_progress: bool, // true = épp fut a számítás a háttérben, false = szabad a pálya
 
     pub view_texture: Option<egui::TextureHandle>,
     pub selected_z_slice: i32,
@@ -68,6 +174,7 @@ struct SpacetimeApp {
     pub is_running_gpu: bool,
     pub need_save: bool,
     pub last_save: u32,
+    pub shared: Arc<SharedSimState>,
 
     pub is_recording: bool,
     pub waiting_for_screenshot: bool,
@@ -86,13 +193,14 @@ impl SpacetimeApp {
         let m = 1.5;
         let r0 = 7.0;
         let grid = SpacetimeGrid::new(width, height, depth, dx, dt, m, r0);
-        let dims_data = GridDimensions { width: width, height: height, depth: depth, dx: dx, dt: dt, step_index: 0, pad1: 0, pad2: 0,};
+        let dims_data = GridDimensions { width: width, height: height, depth: depth, dx: dx, dt: dt, step_index: 0, err1: 0, err2: 0,};
+        
         Self {
             grid,
             dims_data,
             gpu_interface: None,
-            gpu_receiver: None,
-            gpu_in_progress: false,
+            //gpu_receiver: None,
+            //gpu_in_progress: false,
             view_texture: None,
             selected_z_slice: width as i32/2, // depth/2
             slice_only_stats: true,
@@ -104,6 +212,7 @@ impl SpacetimeApp {
             is_running_gpu: false,
             need_save: false,
             last_save: 0,
+            shared: SharedSimState::new(depth/2), // középső Z-sík
             
             is_recording: false,
             waiting_for_screenshot: false,
@@ -112,45 +221,25 @@ impl SpacetimeApp {
             anim: Vec::new(),
         }
     }
-    
-    
-    fn sclice_statistic( &mut self, ctx: &egui::Context) {
-        if self.grid.data.is_empty()  || self.grid.data.len() == 0 {
-            return; 
-        }
+
+    fn sclice_statistic(&mut self, ctx: &egui::Context) {
         let width = self.grid.width as usize;
         let height = self.grid.height as usize;
         let depth = self.grid.depth as usize;
-        if self.is_running_gpu {
-            for z in 0..depth {
-                for y in 0..height {
-                    for x in 0..width {
-                        let idx_1d = x + (y * width) + (z * width * height);
-                        for d in 0..44 { // az E, és B nincs vizsgálva
-                            let val = self.grid.data[idx_1d].data[d];
-                            if !val.is_finite() {
-                                self.is_running_gpu = false;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        
+        let scalar_offset = self.selected_scalar as usize;
+
         let mut current_min = f32::MAX;
         let mut current_max = f32::MIN;
-        let scalar_offset = self.selected_scalar as usize;
         self.selected_inf = false;
         let z_slice = self.selected_z_slice as usize;
+        let z_only = self.slice_only_stats || self.is_running_gpu;
         let x_min = self.min_max_frame;
         let x_max = width-self.min_max_frame;
         let y_min = self.min_max_frame;
         let y_max = height-self.min_max_frame;
-        let z_min = self.min_max_frame;
-        let z_max = depth-self.min_max_frame;
+        let z_min = if z_only { z_slice } else { self.min_max_frame };
+        let z_max = if z_only { z_slice + 1 } else { depth-self.min_max_frame};
         for z in z_min..z_max {
-            // Ha a Checkbox be van jelölve, a külső ciklus átugorja a többi Z-réteget
-            if self.slice_only_stats && z != z_slice { continue; }            
             for y in y_min..y_max {
                 for x in x_min..x_max {
                     let idx_1d = x + (y * width) + (z * width * height);
@@ -168,7 +257,6 @@ impl SpacetimeApp {
         self.min_val = current_min;
         self.max_val = current_max;
 
-        // Segédfüggvény a SymLog transzformációhoz: lineáris [-1, 1] között, azon kívül logaritmikus
         let sym_log = |v: f32| -> f32 {
             if v.abs() <= 1.0 {
                 v
@@ -177,42 +265,106 @@ impl SpacetimeApp {
             }
         };
 
-        // Kiszámítjuk a tömörített tartomány határait
-        let log_min = sym_log(current_min);
-        let log_max = sym_log(current_max);
+        let log_min = sym_log(self.min_val);
+        let log_max = sym_log(self.max_val);
         let log_range = log_max - log_min;
         let all_zero = log_range.abs() < 1e-6;
-        
+
         let mut color_pixels = vec![egui::Color32::BLACK; width * height];
 
         for y in 0..height {
             for x in 0..width {
                 let idx_1d = x + (y * width) + (z_slice * width * height);
                 let val = self.grid.data[idx_1d].data[scalar_offset];
-                let r;
-                let g;
-                let b;
-                if all_zero {
+                let (r, g, b) = if all_zero || !val.is_finite() {
                     let checker = (x / 8 + y / 8) % 2 == 0;
                     let gray = if checker { 45 } else { 25 };
-                    r = gray; g = gray; b = gray;
+                    (gray, gray, gray)
                 } else {
                     let log_val = sym_log(val);
                     let intensity = ((log_val - log_min) / log_range).clamp(0.0, 1.0);
-                    r = (intensity * 255.0) as u8;
-                    g = ((intensity * intensity) * 255.0) as u8;
-                    b = ((1.0 - intensity) * 128.0) as u8;
-                }
+                    (
+                        (intensity * 255.0) as u8,
+                        ((intensity * intensity) * 255.0) as u8,
+                        ((1.0 - intensity) * 128.0) as u8,
+                    )
+                };
                 color_pixels[x + (y * width)] = egui::Color32::from_rgb(r, g, b);
             }
         }
+
         let color_image = egui::ColorImage::new([width, height], color_pixels);
-        self.view_texture = Some(ctx.load_texture(
-            "Spacetime Heatmap Slice",
-            color_image,
-            egui::TextureOptions::NEAREST, // Tiszta, pixeles rácsmegjelenítés elmosás nélkül
-        ));
+        // Ha már létezik a textúra, érdemes a .set()-et használni, így nem foglal újra VRAM-ot minden képkockánál!
+        if let Some(tex) = &mut self.view_texture {
+            tex.set(color_image, egui::TextureOptions::NEAREST);
+        } else {
+            self.view_texture = Some(ctx.load_texture(
+                "Spacetime Heatmap Slice",
+                color_image,
+                egui::TextureOptions::NEAREST,
+            ));
+        }
     }
+
+    fn load_data(&mut self) -> bool {
+        use std::fs::File;
+        use std::io::{BufRead, BufReader};
+        let mut ok = true;
+        let dialog = rfd::FileDialog::new()
+            .set_title("Open CSV File ...")
+            .add_filter("csv", &["csv"]);
+        if let Some(filename) = dialog.pick_file() {
+            if let Ok(file) = File::open(&filename) {
+                if let Some(name) = filename.file_stem().and_then(|s| s.to_str()) {                                
+                    let np: Vec<&str> = name.split('_').collect();
+                    if np.len() >= 5 && np[1].starts_with('i') && np[2].starts_with("dx") &&
+                      np[3].starts_with('m') && np[4].starts_with('r') {
+                        if let Ok(val) = np[1][1..].parse::<u32>() { self.dims_data.step_index = val; } else { ok = false; }
+                        if let Ok(val) = np[2][2..].parse::<f32>() { self.dims_data.dx = val; } else { ok = false; }
+                        if let Ok(val) = np[3][1..].parse::<f32>() { self.grid.m = val; } else { ok = false; }
+                        if let Ok(val) = np[4][1..].parse::<f32>() { self.grid.r0 = val; } else { ok = false; }
+                    }
+                } else { ok = false; }
+                let width = self.grid.width as usize;
+                let height = self.grid.height as usize;
+                let reader = BufReader::new(file);
+                let mut head = false;
+                for line_result in reader.lines() {
+                    if ok  && let Ok(line_str) = line_result {
+                        let trimmed = line_str.trim();
+                        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+                            continue;
+                        }
+                        if !head {
+                            if !trimmed.starts_with("x,y,z,g00,") { ok = false; break; }
+                            head = true;
+                            continue;
+                        }
+                        let parts: Vec<&str> = trimmed.split(',').collect();
+                        if parts.len() >= 55 {
+                            let cx = parts[0].parse::<i32>().unwrap_or(0);
+                            let cy = parts[1].parse::<i32>().unwrap_or(0);
+                            let cz = parts[2].parse::<i32>().unwrap_or(0);
+                            let x = (cx + (self.grid.width as i32) / 2) as u32;
+                            let y = (cy + (self.grid.height as i32) / 2) as u32;
+                            let z = (cz + (self.grid.depth as i32) / 2) as u32;
+                            if x < self.grid.width && y < self.grid.height && z < self.grid.depth {
+                                let idx_1d = x as usize + (y as usize * width) + (z as usize * width * height);
+                                for i in 0..52 {
+                                    if let Ok(val) = parts[i + 3].trim().parse::<f32>() {
+                                        self.grid.data[idx_1d].data[i] = val;
+                                    }
+                                }
+                            } // else { ok = false; break; } // allow other grid size data
+                        } else { ok = false;  break; }
+                    } else { ok = false;  break; }
+                }
+                return ok;
+            }
+        }
+        return false;
+    }
+    
     fn save_cvs(&self) {
         use std::fs::File;
         use std::io::{Write, BufWriter};
@@ -304,19 +456,18 @@ impl SpacetimeApp {
 }
 
 impl eframe::App for SpacetimeApp {
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+    
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
 
-        let mut redraw = false;
-
+        // 1. GYORSBILLENTYŰK (Ctrl+S, Ctrl+Q)
         if ctx.input_mut(|i| {
             i.consume_shortcut(&egui::KeyboardShortcut::new(
                 egui::Modifiers::COMMAND,
                 egui::Key::S,
             ))
         }) {
-            // save csv and 
             self.need_save = true;
-            self.is_running_gpu = false;
+            self.shared.mode.store(MODE_STOPPED, Ordering::Release);
         }
         if ctx.input_mut(|i| {
             i.consume_shortcut(&egui::KeyboardShortcut::new(
@@ -324,8 +475,7 @@ impl eframe::App for SpacetimeApp {
                 egui::Key::Q,
             ))
         }) {
-            // stop simulate 
-            self.is_running_gpu = false;
+            self.shared.mode.store(MODE_STOPPED, Ordering::Release);
         }
 
         ctx.input(|i| {
@@ -402,173 +552,161 @@ impl eframe::App for SpacetimeApp {
                 
             }
         }
-        
+
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(814.0, 572.0)));
 
-        egui::CentralPanel::default().frame(egui::Frame::NONE.inner_margin(0.0)).show(ctx, |ui| {
+        let mut redraw = false;
 
+        egui::CentralPanel::default().frame(egui::Frame::NONE.inner_margin(0.0)).show(ctx, |ui| {
+            // 2. EGYSZERI GPU INICIALIZÁLÁS ÉS HÁTTÉRSZÁL INDÍTÁS
             if self.gpu_interface.is_none() {
+                println!("Dedikált Compute GPU inicializálása...");
+                if let Some(interface) = GpuInterface::init_standalone(&self) {
+                    let interface_arc = Arc::new(std::sync::Mutex::new(interface));
+                    self.gpu_interface = Some(Arc::clone(&interface_arc));
+
+                    start_compute_thread(
+                        Arc::clone(&interface_arc),
+                        Arc::clone(&self.shared),
+                        ctx.clone(),
+                    );
+                    redraw = true;
+                    println!("GPU OK");
+                }
+            }
+            /*if self.gpu_interface.is_none() {
                 if let Some(render_state) = frame.wgpu_render_state() {
                     println!("wgpu_render_state state exist, start ...");
                     if let Some(interface) = GpuInterface::init(render_state, &self) {
-                        self.gpu_interface = Some(Arc::new(std::sync::Mutex::new(interface)));
-                        self.gpu_in_progress = false;
-                        self.gpu_receiver = None;
+                        let interface_arc = Arc::new(std::sync::Mutex::new(interface));
+                        self.gpu_interface = Some(Arc::clone(&interface_arc));
+
+                        start_compute_thread(
+                            Arc::clone(&interface_arc),
+                            Arc::clone(&self.shared),
+                            ctx.clone(),
+                        );
                         redraw = true;
                         println!("GPU OK");
                     }
                 }
-            }
+            }*/
             if self.gpu_interface.is_none() {
                 ctx.request_repaint();
                 return;
             }
 
+            // Aktuális futási állapot lekérdezése
+            let current_mode = self.shared.mode.load(Ordering::Acquire);
+            self.is_running_gpu = current_mode == MODE_RUNNING;
+
+            // 3. ESEMÉNYEK FELDOLGOZÁSA A HÁTTÉRSZÁLTÓL
+            // A) Teljes megállás történt (1 lépés vége, kézi Stop, 10k határ vagy GPU hiba)
+            if self.shared.full_data_updated.swap(false, Ordering::AcqRel) {
+                if let Some(interface_arc) = &self.gpu_interface {
+                    if let Ok(interface) = interface_arc.lock() {
+                        interface.get_buffer(&mut self.grid.data);
+                        interface.get_dims(&mut self.dims_data);
+                    }
+                }
+
+                if self.shared.has_error.swap(false, Ordering::AcqRel) {
+                    println!("KRITIKUS GPU HIBA (NaN/Inf) a {}. lépésnél!", self.dims_data.step_index);
+                }
+
+                if self.shared.checkpoint_reached.swap(false, Ordering::AcqRel) {
+                    self.save_cvs();
+                    self.last_save = self.dims_data.step_index;
+                    self.shared.slice_requested.store(true, Ordering::Release);
+                    self.shared.mode.store(MODE_RUNNING, Ordering::Release);
+                    self.is_running_gpu = true;
+
+                }
+                self.sclice_statistic(ctx);
+                redraw = true;
+            }
+            // B) Élő Z-szelet érkezett folyamatos futás közben
+            else if self.shared.slice_ready.load(Ordering::Acquire) {
+                if let Some(interface_arc) = &self.gpu_interface {
+                    if let Ok(interface) = interface_arc.lock() {
+                        interface.get_buffer(&mut self.grid.data);
+                        interface.get_dims(&mut self.dims_data);
+                    }
+                }
+                self.shared.slice_ready.store(false, Ordering::Release);
+
+                self.sclice_statistic(ctx);
+                redraw = true;
+
+                // Ha még fut a szimuláció, azonnal kérjük a következő friss Z-szeletet
+                if self.is_running_gpu {
+                    self.shared.slice_requested.store(true, Ordering::Release);
+                }
+            }
+
+            // Szinkronizáljuk a kiválasztott Z-síkot a háttérszállal
+            self.shared.target_z.store(self.selected_z_slice as u32, Ordering::Relaxed);
+
             ui.separator();
-            // IDŐLÉPÉST VEZÉRLŐ GOMBOK
-            let mut press_once = false;
+
+            // 4. IDŐLÉPÉST VEZÉRLŐ GOMBOK
             ui.horizontal(|ui| {
-                if ui.button("One Step Simulate").clicked() {
-                    //self.run_one_simulation_step();
-                    press_once = true;
-                    //redraw = true;
+                // Csak álló helyzetben engedjük az 1 lépést
+                if ui.add_enabled(!self.is_running_gpu, egui::Button::new("One Step Simulate")).clicked() {
+                    if let Some(interface_arc) = &self.gpu_interface {
+                        if let Ok(mut interface) = interface_arc.lock() {
+                            interface.copy_dims(self.dims_data);
+                        }
+                    }
+                    self.shared.mode.store(MODE_SINGLE_STEP, Ordering::Release);
                 }
 
                 // START / STOP GOMB
-                let button_text = if self.is_running_gpu { "⏸ STOP Simulate (Ctrl+Q)" } else { "▶ START Simulate" };
+                let button_text = if self.is_running_gpu {
+                    "⏸ STOP Simulate (Ctrl+Q)"
+                } else {
+                    "▶ START Simulate"
+                };
                 if ui.button(button_text).clicked() {
-                    self.is_running_gpu = !self.is_running_gpu;
-                }
-                // AUTOMATIKUS MEGHÍVÁS: Ha fut a szimuláció, minden frame-en végrehajtunk egy időlépést
-                if self.is_running_gpu || press_once {
-                    if !self.gpu_in_progress {
-                        if (self.dims_data.step_index % 10000) == 0 && self.dims_data.step_index != self.last_save {
-                            self.need_save = true;
-                            self.is_running_gpu = false;
-                        }
-                        else if let Some(interface_arc) = &self.gpu_interface {
-                            self.gpu_in_progress = true; // Zároljuk a felületet az újabb indítások ellen
+                    if self.is_running_gpu {
+                        self.shared.mode.store(MODE_STOPPED, Ordering::Release);
+                    } else {
+                        // Elindítjuk, és rögtön kérünk egy első élő Z-szeletet is
+                        if let Some(interface_arc) = &self.gpu_interface {
                             if let Ok(mut interface) = interface_arc.lock() {
                                 interface.copy_dims(self.dims_data);
                             }
-                            // Klónozzuk az Arc mutatót a háttérszál számára (ez elképesztően olcsó művelet)
-                            let interface_for_thread = interface_arc.clone();
-                            let ctx_clone = ui.ctx().clone();
-                            // Létrehozzuk az MPSC csatornát az időlépés végének jelzésére
-                            let (tx, rx) = std::sync::mpsc::channel();
-                            self.gpu_receiver = Some(rx);
-                            std::thread::spawn(move || {
-                                if let Ok(mut interface) = interface_for_thread.lock() {
-                                    interface.run_one_simulation_step();
-                                }
-                                let _ = tx.send(true);
-                                ctx_clone.request_repaint();
-                            });
                         }
+                        self.shared.slice_ready.store(false, Ordering::Release);
+                        self.shared.slice_requested.store(true, Ordering::Release);
+                        self.shared.mode.store(MODE_RUNNING, Ordering::Release);
                     }
                 }
 
-                if let Some(receiver) = &self.gpu_receiver {
-                    // A try_recv() nem-blokkoló: ha a háttérszál még dolgozik, azonnal továbblép, nincs akadás!
-                    if let Ok(true) = receiver.try_recv() {
-                        // Megérkezett a jel! Kivesszük az adatokat az interfészből a te get_buffer függvényeddel
-                        if let Some(interface_arc) = &self.gpu_interface {
-                            if let Ok(interface) = interface_arc.lock() {
-                                interface.get_buffer(&mut self.grid.data);
-                                interface.get_dims(&mut self.dims_data);
-                            }
-                        }
-                        // Azonnal legeneráljuk az új hőtérkép textúrát a frissen beérkezett rácsból
-                        //let ctx_clone = ui.ctx().clone();
-                        self.sclice_statistic(ctx);
-                        redraw = true;
-                        // Felszabadítjuk a rendszert, a következő frame-en indulhat a következő automatikus kör!
-                        self.gpu_in_progress = false;
-                        self.gpu_receiver = None;
-                        //println!("A szimuláció sikeresen beolvasta a {}. időlépést a RAM-ból!", self.dims_data.step_index);
-                    }
-                }
-                
-                if self.need_save || (!self.is_running_gpu && ui.button("Save data (csv) [Ctrl+S]").clicked()) {
+                // MENTÉS (Ctrl+S, 10k határ, vagy kézi gombnyomás)
+                // Fontos: csak akkor mentünk, ha a GPU már ténylegesen megállt (!self.is_running_gpu)!
+                if !self.is_running_gpu && (self.need_save || ui.button("Save data (csv) [Ctrl+S]").clicked()) {
                     self.save_cvs();
                     self.last_save = self.dims_data.step_index;
-                    if self.need_save {
-                        self.is_running_gpu = true;
-                        self.need_save = false;
-                    }
+                    self.need_save = false;
                 }
-                
+
+                // BETÖLTÉS
                 if !self.is_running_gpu && ui.button("Load data (csv)").clicked() {
-                    use std::fs::File;
-                    use std::io::{BufRead, BufReader};
-                    let mut ok = true;
-                    let dialog = rfd::FileDialog::new()
-                        .set_title("Open CSV File ...")
-                        .add_filter("csv", &["csv"]);
-                    if let Some(filename) = dialog.pick_file() {
-                        if let Ok(file) = File::open(&filename) {
-                            if let Some(name) = filename.file_stem().and_then(|s| s.to_str()) {                                
-                                let np: Vec<&str> = name.split('_').collect();
-                                if np.len() >= 5 && np[1].starts_with('i') && np[2].starts_with("dx") &&
-                                  np[3].starts_with('m') && np[4].starts_with('r') {
-                                    if let Ok(val) = np[1][1..].parse::<u32>() { self.dims_data.step_index = val; } else { ok = false; }
-                                    if let Ok(val) = np[2][2..].parse::<f32>() { self.dims_data.dx = val; } else { ok = false; }
-                                    if let Ok(val) = np[3][1..].parse::<f32>() { self.grid.m = val; } else { ok = false; }
-                                    if let Ok(val) = np[4][1..].parse::<f32>() { self.grid.r0 = val; } else { ok = false; }
-                                }
-                            } else { ok = false; }
-                            let width = self.grid.width as usize;
-                            let height = self.grid.height as usize;
-                            let reader = BufReader::new(file);
-                            let mut head = false;
-                            for line_result in reader.lines() {
-                                if ok  && let Ok(line_str) = line_result {
-                                    let trimmed = line_str.trim();
-                                    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
-                                        continue;
-                                    }
-                                    if !head {
-                                        if !trimmed.starts_with("x,y,z,g00,") { ok = false; break; }
-                                        head = true;
-                                        continue;
-                                    }
-                                    let parts: Vec<&str> = trimmed.split(',').collect();
-                                    if parts.len() >= 55 {
-                                        let cx = parts[0].parse::<i32>().unwrap_or(0);
-                                        let cy = parts[1].parse::<i32>().unwrap_or(0);
-                                        let cz = parts[2].parse::<i32>().unwrap_or(0);
-                                        let x = (cx + (self.grid.width as i32) / 2) as u32;
-                                        let y = (cy + (self.grid.height as i32) / 2) as u32;
-                                        let z = (cz + (self.grid.depth as i32) / 2) as u32;
-                                        if x < self.grid.width && y < self.grid.height && z < self.grid.depth {
-                                            let idx_1d = x as usize + (y as usize * width) + (z as usize * width * height);
-                                            for i in 0..52 {
-                                                if let Ok(val) = parts[i + 3].trim().parse::<f32>() {
-                                                    self.grid.data[idx_1d].data[i] = val;
-                                                }
-                                            }
-                                        } // else { ok = false; break; } // allow other grid size data
-                                    } else { ok = false;  break; }
-                                } else { ok = false;  break; }
+                    if self.load_data() {
+                        self.last_save = self.dims_data.step_index;
+                        if let Some(interface_arc) = &self.gpu_interface {
+                            if let Ok(mut interface) = interface_arc.lock() {
+                                interface.write_buffer(&self.grid.data);
+                                interface.copy_dims(self.dims_data);
                             }
-                            if ok {
-                                self.last_save = self.dims_data.step_index;
-                            }
-                            if ok && let Some(interface_arc) = &self.gpu_interface {                    
-                                if let Ok(mut interface) = interface_arc.lock() {
-                                    println!("A szimulációs adatok sikeresen visszaolvasva {} fájlból",filename.display());
-                                    interface.write_buffer(&self.grid.data);
-                                    interface.copy_dims(self.dims_data);
-                                } else { ok = false; }
-                            } else { ok = false; }
-                        } else { ok = false; }
-                        if ok {
-                            self.sclice_statistic(ctx);
-                            ui.ctx().request_repaint();
                         }
+                        self.sclice_statistic(ctx);
+                        ui.ctx().request_repaint();
                     }
                 }
-                
+
+                // Z ANIMÁCIÓ MENTÉS (Álló helyzetben a már CPU-n lévő teljes grid.data-ból dolgozik!)
                 if !self.is_running_gpu && ui.button("Save z animation").clicked() {
                     self.anim = Vec::new();
                     self.original_z = self.selected_z_slice;
@@ -745,11 +883,13 @@ impl eframe::App for SpacetimeApp {
                     });
                 });
             });
-            if redraw {
-                self.sclice_statistic(ctx);
-            }
         });
+        if redraw {
+            self.sclice_statistic(ctx);
+        }
+
     }
+
 }
 
 struct GpuInterface {
@@ -780,14 +920,46 @@ struct GridDimensions {
     dx: f32,
     dt: f32,
     step_index: u32,
-    pad1: u32,
-    pad2: u32,
+    err1: u32,
+    err2: u32,
 }
 
 
 impl GpuInterface {
     
-    fn init(render_state: &egui_wgpu::RenderState, app: &SpacetimeApp) -> Option<Self> {
+    pub fn init_standalone(app: &SpacetimeApp) -> Option<Self> {
+        // 1. Létrehozunk egy teljesen független wgpu példányt (DirectX 12 vagy Vulkan)
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..Default::default()
+        });
+
+        // 2. Kiválasztjuk a nagy teljesítményű videókártyát (RTX 5060)
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None, // Nem rajzol képernyőre, tisztán számol!
+            force_fallback_adapter: false,
+        }))
+        .ok()?;
+
+        println!("Dedikált Compute GPU: {:?}", adapter.get_info().name);
+
+        // 3. Létrehozunk egy saját, független Device-ot és Queue-t
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("Spacetime Dedicated Compute Device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: adapter.limits(),
+                memory_hints: wgpu::MemoryHints::Performance,
+                ..Default::default()
+            },
+        ))
+        .ok()?;
+
+        Self::init_common(device.into(), queue.into(), app)
+    }
+
+    /*fn init(render_state: &egui_wgpu::RenderState, app: &SpacetimeApp) -> Option<Self> {
         
         let limits = render_state.adapter.limits();
         if limits.max_storage_buffers_per_shader_stage  < 4 {
@@ -798,11 +970,18 @@ impl GpuInterface {
         let device = render_state.device.clone();
         let queue = render_state.queue.clone();
         println!("limits.max_storage_buffers_per_shader_stage : {:?}",limits.max_storage_buffers_per_shader_stage );
-
+        Self::init_common(device.into(), queue.into(), app)
+    }*/
+    
+    pub fn init_common( device: Arc<wgpu::Device>, queue: Arc<wgpu::Queue>, app: &SpacetimeApp) -> Option<Self> {
         let dims_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Grid Dimensions Uniform Buffer"),
             size: std::mem::size_of::<GridDimensions>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::UNIFORM
+                | wgpu::BufferUsages::STORAGE   // <-- Hogy a NaN-ellenőrző shader írhassa!
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC, // <-- Hogy kiolvashassuk belőle a err1, err2-t!
+            //usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         queue.write_buffer(&dims_buffer, 0, bytemuck::bytes_of(&app.dims_data));
@@ -814,15 +993,17 @@ impl GpuInterface {
         });
         println!("Shader OK");
 
-
-
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Spacetime Group Layout"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None, },
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
@@ -977,83 +1158,176 @@ impl GpuInterface {
         self.queue.write_buffer(&self.buffer_a, 0, bytemuck::cast_slice(&self.buffer_data));
     }
     
-    fn run_one_simulation_step( &mut self) {
-
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Spacetime Command Encoder"),
-        });
-
-        // @compute @workgroup_size(4, 4, 4)
+    fn write_dims(&mut self) {
+        self.dims_data.err1 = 0;
+        self.dims_data.err2 = 0;
+        self.queue.write_buffer(&self.dims_buffer, 0, bytemuck::bytes_of(&self.dims_data));
+    }
+    
+    /// Lefuttat `steps` lépést a GPU-n.
+    /// Visszatér `true`-val, ha hiba (`err1` vagy `err2` != 0) történt.
+    fn enqueue_steps_no_wait(&mut self, steps: u32) {
         let workgroups_x = (self.dims_data.width + 3) / 4;
         let workgroups_y = (self.dims_data.height + 3) / 4;
         let workgroups_z = (self.dims_data.depth + 3) / 4;
-        
-        self.queue.write_buffer(&self.dims_buffer, 0, bytemuck::bytes_of(&self.dims_data));
-        
-        {
-            let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Spacetime Compute Pass"),
-                timestamp_writes: None,
+
+        let mut encoders = Vec::with_capacity(steps as usize);
+
+        for _ in 0..steps {
+            let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Batch Spacetime Compute Encoder"),
             });
-            
-            compute_pass.set_bind_group(0, &self.bind_group, &[]);
-
-            compute_pass.set_pipeline(&self.compute_pipeline_1);
-            compute_pass.dispatch_workgroups(workgroups_x, workgroups_y, workgroups_z);
-
-            compute_pass.set_pipeline(&self.compute_pipeline_2);
-            compute_pass.dispatch_workgroups(workgroups_x, workgroups_y, workgroups_z);
-
-            compute_pass.set_pipeline(&self.compute_pipeline_3);
-            compute_pass.dispatch_workgroups(workgroups_x, workgroups_y, workgroups_z);
-
-            compute_pass.set_pipeline(&self.compute_pipeline_4);                        
-            compute_pass.dispatch_workgroups(workgroups_x, workgroups_y, workgroups_z);
-
-            compute_pass.set_pipeline(&self.compute_pipeline_5);                        
-            compute_pass.dispatch_workgroups(workgroups_x, workgroups_y, workgroups_z);
-            
-            self.dims_data.step_index += 1;
-        }
-
-        //let staging_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-        //    label: Some("Staging Buffer"),
-        //    size: self.io_buffer_size,
-        //    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        //    mapped_at_creation: false,
-        //});
-        encoder.copy_buffer_to_buffer( &self.buffer_a, 0, &self.staging_buffer, 0, self.io_buffer_size );
-
-        //self.queue.submit(Some(encoder.finish()));
-        self.queue.submit(std::iter::once(encoder.finish()));
-
-        let total_f32_elements = (self.dims_data.width * self.dims_data.height * self.dims_data.depth) as usize * 52;
-        let mut local_data_copy = vec![0.0f32; total_f32_elements];
-        
-        let buffer_slice = self.staging_buffer.slice(..);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        buffer_slice.map_async(wgpu::MapMode::Read, move |v| { let _ = sender.send(v);});
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        if let Ok(Ok(())) = receiver.try_recv() {
             {
-                let data_view = buffer_slice.get_mapped_range();
-                let result_data: &[f32] = bytemuck::cast_slice(&data_view);
-                local_data_copy.copy_from_slice(result_data);
-                drop(data_view);
+                let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("Batch Spacetime Compute Pass"),
+                    timestamp_writes: None,
+                });
+                compute_pass.set_bind_group(0, &self.bind_group, &[]);
+
+                compute_pass.set_pipeline(&self.compute_pipeline_1);
+                compute_pass.dispatch_workgroups(workgroups_x, workgroups_y, workgroups_z);
+
+                compute_pass.set_pipeline(&self.compute_pipeline_2);
+                compute_pass.dispatch_workgroups(workgroups_x, workgroups_y, workgroups_z);
+
+                compute_pass.set_pipeline(&self.compute_pipeline_3);
+                compute_pass.dispatch_workgroups(workgroups_x, workgroups_y, workgroups_z);
+
+                compute_pass.set_pipeline(&self.compute_pipeline_4);
+                compute_pass.dispatch_workgroups(workgroups_x, workgroups_y, workgroups_z);
+
+                compute_pass.set_pipeline(&self.compute_pipeline_5);
+                compute_pass.dispatch_workgroups(workgroups_x, workgroups_y, workgroups_z);
             }
+            encoders.push(encoder.finish());
         }
-        else {
-            println!("Hiba: A GPU nem tudta megfelelően feltérképezni a memóriát!");
+        // Az összes lépés egyetlen hatalmas csomagban megy az RTX 5060-ra
+        self.queue.submit(encoders);
+
+    }
+
+    fn sync_and_read_status(&mut self) -> bool {
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Status Copy Encoder"),
+        });
+        encoder.copy_buffer_to_buffer(&self.dims_buffer, 20, &self.staging_buffer, 0, 12);
+        self.queue.submit(std::iter::once(encoder.finish()));
+        
+        // Kiolvassuk a 12 bájtot (step_index, err1, err2)
+        let slice = self.staging_buffer.slice(0..12);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |v| {
+            let _ = sender.send(v);
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+
+        let mut has_error = false;
+        if let Ok(Ok(())) = receiver.try_recv() {
+            let view = slice.get_mapped_range();
+            let tail: &[u32] = bytemuck::cast_slice(&view);
+            // tail[0] = step_index, tail[1] = err1, tail[2] = err2
+            self.dims_data.step_index = tail[0];
+            self.dims_data.err1 = tail[1];
+            self.dims_data.err2 = tail[2];
+            has_error = tail[1] != 0 || tail[2] != 0;
+            drop(view);
         }
         self.staging_buffer.unmap();
 
-        let mut src_f32_idx = 0;
-        for p in &mut self.buffer_data {
-            p.data.copy_from_slice(&local_data_copy[src_f32_idx..src_f32_idx + 52]);
-            src_f32_idx += 52;
-        }
+        has_error
     }
-    
+
+    // 2. Csak akkor hívod meg, amikor tényleg kell az adat a CPU-n (pl. minden 500. lépésnél)!
+    fn readback_to_cpu(&mut self) {
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Readback Encoder"),
+        });
+        encoder.copy_buffer_to_buffer(&self.buffer_a, 0, &self.staging_buffer, 0, self.io_buffer_size);
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        let buffer_slice = self.staging_buffer.slice(..);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        buffer_slice.map_async(wgpu::MapMode::Read, move |v| {
+            let _ = sender.send(v);
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+
+        if let Ok(Ok(())) = receiver.try_recv() {
+            let data_view = buffer_slice.get_mapped_range();
+            let result_data: &[f32] = bytemuck::cast_slice(&data_view);
+
+            // Közvetlen másolás a köztes 300 MB-os local_data_copy Vec nélkül!
+            for (p, chunk) in self.buffer_data.iter_mut().zip(result_data.chunks_exact(52)) {
+                p.data.copy_from_slice(chunk);
+            }
+            drop(data_view);
+        } else {
+            println!("Hiba: A GPU nem tudta megfelelően feltérképezni a memóriát!");
+        }
+        self.staging_buffer.unmap();
+    }
+
+
+    // 3. SEBÉSZI PONTOSSÁGÚ Z-SÍK KIMENTÉS (Csak 1 réteget másol át PCIe-n!)
+    fn readback_z_slice_to_cpu(&mut self, z_target: u32) {
+        if z_target >= self.dims_data.depth {
+            println!("Hiba: A megadott Z koordináta ({}) kívül esik a rácson!", z_target);
+            return;
+        }
+
+        let width = self.dims_data.width as u64;
+        let height = self.dims_data.height as u64;
+        let cells_per_slice = width * height;
+        
+        // Egy cella 52 darab f32-ből áll (52 * 4 = 208 bájt)
+        let bytes_per_cell = 52 * std::mem::size_of::<f32>() as u64;
+        let slice_byte_size = cells_per_slice * bytes_per_cell;
+        let src_byte_offset = (z_target as u64) * slice_byte_size;
+
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Z-Slice Readback Encoder"),
+        });
+
+        // Csak a kiválasztott Z-síkot másoljuk át a staging_buffer 0. bájtjától kezdve!
+        encoder.copy_buffer_to_buffer(
+            &self.buffer_a,
+            src_byte_offset,
+            &self.staging_buffer,
+            0,
+            slice_byte_size,
+        );
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        // Csak a másolt bájttartományt térképezzük fel (slice(0..slice_byte_size))
+        let buffer_slice = self.staging_buffer.slice(0..slice_byte_size);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        buffer_slice.map_async(wgpu::MapMode::Read, move |v| {
+            let _ = sender.send(v);
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+
+        if let Ok(Ok(())) = receiver.try_recv() {
+            let data_view = buffer_slice.get_mapped_range();
+            let result_data: &[f32] = bytemuck::cast_slice(&data_view);
+
+            // Kiszámoljuk, hogy a CPU oldali Vec-ben hol kezdődik és hol végződik ez a Z-sík
+            let start_cell_idx = (z_target as usize) * (cells_per_slice as usize);
+            let end_cell_idx = start_cell_idx + (cells_per_slice as usize);
+
+            // Közvetlen másolás kizárólag az adott Z-réteg celláiba
+            for (p, chunk) in self.buffer_data[start_cell_idx..end_cell_idx]
+                .iter_mut()
+                .zip(result_data.chunks_exact(52))
+            {
+                p.data.copy_from_slice(chunk);
+            }
+            drop(data_view);
+        } else {
+            println!("Hiba: A GPU nem tudta feltérképezni a Z-szelet memóriáját!");
+        }
+        self.staging_buffer.unmap();
+    }
+
 }
 
 

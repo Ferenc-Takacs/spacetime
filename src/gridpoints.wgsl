@@ -5,17 +5,17 @@ struct GridDimensions {
     dxyz: f32,
     dt: f32,
     step_index: u32,
-    pad1: u32,
-    pad2: u32,
+    err1: atomic<u32>,
+    err2: u32,
 }
 
 struct GridPoints {
     a : array<f32, 52>,
 }
 
-@group(0) @binding(0) var<uniform> dims: GridDimensions;
-@group(0) @binding(1) var<storage, read_write> buff_old : array<GridPoints>; // dims.width * dims.height * dims.depth * (13 * sizeof(f32))
-@group(0) @binding(2) var<storage, read_write> buff_new : array<GridPoints>; // dims.width * dims.height * dims.depth * (13 * sizeof(f32))
+@group(0) @binding(0) var<storage, read_write> dims: GridDimensions;
+@group(0) @binding(1) var<storage, read_write> buff_old : array<GridPoints>; // dims.width * dims.height * dims.depth * (13 * sizeof(vec4<f32>))
+@group(0) @binding(2) var<storage, read_write> buff_new : array<GridPoints>; // dims.width * dims.height * dims.depth * (13 * sizeof(vec4<f32>))
 
 alias MetricPoint = array<f32, 10>;
     //  struct MetricPoint { // symmetric 2D matrix
@@ -59,43 +59,45 @@ const B_22      = 49;
 const B_12      = 50; //(Mágneses örvény)
 const B_SQ      = 51;
 
-fn check_idx(id: vec3<u32>) -> i32 {
-    if (id.x >= dims.width || id.y >= dims.height || id.z >= dims.depth) { return -1; }
-    return i32(id.x + (id.y + id.z * dims.height) * dims.width);
+fn check_idx(id: vec3<u32>) -> u32 {
+    if (dims.err2 != 0u || id.x >= dims.width || id.y >= dims.height || id.z >= dims.depth) {
+        return 0xFFFFFFFFu;
+    }
+    return id.x + (id.y + id.z * dims.height) * dims.width;
 }
 
-fn next_(address: i32, dx: i32, dy: i32, dz: i32 ) -> i32 {
-    let w = i32(dims.width);
-    let h = i32(dims.height);
-    let d = i32(dims.depth);
+fn next_(address: u32, dx: i32, dy: i32, dz: i32 ) -> u32 {
+    let w = dims.width;
+    let h = dims.height;
+    let d = dims.depth;
     let a = address / w;
     var x = address - a * w;
     var z = a / h;
     var y = a - z * h;
-    x = clamp(x + dx, 0, w - 1);
-    y = clamp(y + dy, 0, h - 1);
-    z = clamp(z + dz, 0, d - 1);
+    x = u32(clamp(i32(x) + dx, 0, i32(w - 1)));
+    y = u32(clamp(i32(y) + dy, 0, i32(h - 1)));
+    z = u32(clamp(i32(z) + dz, 0, i32(d - 1)));
     return x + (y + z * h) * w;
 }
 
-fn next(address: i32, dx: i32, dy: i32, dz: i32 ) -> i32 {
-    let w = i32(dims.width);
-    let h = i32(dims.height);
-    let d = i32(dims.depth);
+fn next(address: u32, dx: i32, dy: i32, dz: i32 ) -> u32 {
+    let w = dims.width;
+    let h = dims.height;
+    let d = dims.depth;
     let a = address / w;
     var x = address - a * w;
     var z = a / h;
     var y = a - z * h;
-    x = x + dx;
-    y = y + dy;
-    z = z + dz;
-    if (x < 0 || x >= w || y < 0 || y >= h || z < 0 || z >= d) {
-        return -1;
+    x = x + u32(dx);
+    y = y + u32(dy);
+    z = z + u32(dz);
+    if (x >= w || y >= h || z >= d) {
+        return 0xFFFFFFFFu;
     }
     return x + (y + z * h) * w;
 }
 
-fn get_metric(old: i32, address: i32, offs: i32) -> MetricPoint {
+fn get_metric(old: i32, address: u32, offs: i32) -> MetricPoint {
     var m: MetricPoint;
     if( old == OLD ) {
         m[0] = buff_old[address].a[offs];
@@ -124,7 +126,7 @@ fn get_metric(old: i32, address: i32, offs: i32) -> MetricPoint {
     return m;
 }
 
-fn set_metric(old: i32, address: i32, offs: i32, m: MetricPoint){
+fn set_metric(old: i32, address: u32, offs: i32, m: MetricPoint){
     if( old == OLD ) {
         buff_old[address].a[offs]   = m[0];
         buff_old[address].a[offs+1] = m[1];
@@ -151,7 +153,7 @@ fn set_metric(old: i32, address: i32, offs: i32, m: MetricPoint){
     }
 }
 
-fn get_scalar(old: i32, address: i32, offs: i32) -> f32 {
+fn get_scalar(old: i32, address: u32, offs: i32) -> f32 {
     var s: f32;
     if( old == OLD ) {
         s = buff_old[address].a[offs];
@@ -162,7 +164,7 @@ fn get_scalar(old: i32, address: i32, offs: i32) -> f32 {
     return s;
 }
 
-fn set_scalar(old: i32, address: i32, offs: i32, s: f32) {
+fn set_scalar(old: i32, address: u32, offs: i32, s: f32) {
     if( old == OLD ) {
         buff_old[address].a[offs] = s;
     }
@@ -171,7 +173,7 @@ fn set_scalar(old: i32, address: i32, offs: i32, s: f32) {
     }
 }
 
-fn store_christoffel_scratchpad(ch: Christoffel40, address: i32) {
+fn store_christoffel_scratchpad(ch: Christoffel40, address: u32) {
     buff_new[address].a[ 0] = ch[ 0];
     buff_new[address].a[ 1] = ch[ 1];
     buff_new[address].a[ 2] = ch[ 2];
@@ -214,7 +216,7 @@ fn store_christoffel_scratchpad(ch: Christoffel40, address: i32) {
     buff_new[address].a[39] = ch[39];
 }
 
-fn load_christoffel_scratchpad(address: i32) -> Christoffel40 {
+fn load_christoffel_scratchpad(address: u32) -> Christoffel40 {
     var ch: Christoffel40;
     ch[ 0] = buff_new[address].a[ 0];
     ch[ 1] = buff_new[address].a[ 1];
@@ -264,7 +266,6 @@ fn isInfNan(x: f32) -> bool {
     let exponent = (bits & 0x7f800000u) == 0x7f800000u;
     return exponent;
 }
-
 
 ///////////////////////////////////////////////////////////////////////////////////////
 
@@ -316,7 +317,14 @@ fn invert_metric(p: MetricPoint) -> MetricPoint {
 @compute @workgroup_size(4, 4, 4)
 fn phase1(@builtin(global_invocation_id) coords: vec3<u32>) {
     let address = check_idx(coords);
-    if ( address<0 ) { return; }
+    if ( address==0xFFFFFFFFu) { return; }
+    let e1 = atomicLoad(&dims.err1);
+    if (e1 != 0u) {
+        if (address == 0u) {
+            dims.err2 = e1;
+        }
+        return;
+    }
     
     let g = get_metric(OLD, address, METRIC);
     let inv = invert_metric(g);
@@ -383,7 +391,7 @@ fn get_deriv(mu: u32, a: u32, b: u32, d: Derive) -> f32 {
     else               { return (d.g_z_p[To_idx(a,b)] - d.g_z_m[To_idx(a,b)]) * d.d_z; }
 }
 
-fn get_christoffel_at(address: i32, d: i32) -> Christoffel40 {
+fn get_christoffel_at(address: u32, d: i32) -> Christoffel40 {
     let g_inverz  = get_metric(OLD,address, INVERZ);
     var der: Derive;
     der.g_center = get_metric(OLD,address, METRIC);
@@ -509,7 +517,8 @@ fn get_christoffel_at(address: i32, d: i32) -> Christoffel40 {
 @compute @workgroup_size(4, 4, 4)
 fn phase2(@builtin(global_invocation_id) coords: vec3<u32>) {
     let address = check_idx(coords);
-    if ( address<0 ) { return; }
+    if (address==0xFFFFFFFFu) { return; }
+    if (address == 0u) { dims.step_index += 1u; }
 
     let ch1 = get_christoffel_at(address,1);
     let ch2 = get_christoffel_at(address,2);
@@ -521,7 +530,7 @@ fn phase2(@builtin(global_invocation_id) coords: vec3<u32>) {
 }
 // ==========================================
 
-fn deriv_gamma(address: i32, L: u32, M: u32, N: u32, dir: u32) -> f32 {
+fn deriv_gamma(address: u32, L: u32, M: u32, N: u32, dir: u32) -> f32 {
     var coords_plus  = address; var coords_minus = address;
     if (dir == 1u)      { coords_plus = next(address, 1, 0, 0); coords_minus = next(address, -1, 0, 0); }
     else if (dir == 2u) { coords_plus = next(address, 0, 1, 0); coords_minus = next(address, 0, -1, 0); }
@@ -539,7 +548,7 @@ fn deriv_gamma(address: i32, L: u32, M: u32, N: u32, dir: u32) -> f32 {
     return (ch_plus[idx] - ch_minus[idx]) * mul;
 }
 
-fn get_riemann_element(address: i32, chris: Christoffel40, L: u32, M: u32, N: u32, nu: u32) -> f32 {
+fn get_riemann_element(address: u32, chris: Christoffel40, L: u32, M: u32, N: u32, nu: u32) -> f32 {
     // Riemann formula: d_N Gamma^L_M_nu - d_nu Gamma^L_M_N + Gamma * Gamma tagok
     let term_deriv = deriv_gamma(address, L, M, nu, N) - deriv_gamma(address, L, M, N, nu);
     var term_nonlinear = 0.0;
@@ -567,7 +576,7 @@ struct Riemann20 {
 }
 
 
-fn compute_riemann_20(address: i32, chris: Christoffel40, g: MetricPoint) -> Riemann20 {
+fn compute_riemann_20(address: u32, chris: Christoffel40, g: MetricPoint) -> Riemann20 {
     var R: Riemann20;
     // Segéd-vektor az index leengedéséhez (R_abcd = g_am * R^m_bcd)
     var R_up = vec4(0.0);
@@ -826,7 +835,7 @@ struct MagneticWeyl5 {
     B12: f32, B13: f32, B23: f32,
 }
 
-fn compute_gravito_electromagnetism(address: i32, R: Riemann20, Rc: MetricPoint, g: MetricPoint, i: MetricPoint) {
+fn compute_gravito_electromagnetism(address: u32, R: Riemann20, Rc: MetricPoint, g: MetricPoint, i: MetricPoint) {
     var E: ElectricWeyl5;
     var B: MagneticWeyl5;
 
@@ -920,7 +929,7 @@ fn compute_energy_momentum_tensor(g: MetricPoint, k: MetricPoint) -> MetricPoint
 @compute @workgroup_size(4, 4, 4)
 fn phase3(@builtin(global_invocation_id) coords: vec3<u32>) {
     let address = check_idx(coords);
-    if ( address<0 ) { return; }
+    if (address==0xFFFFFFFFu) { return; }
     
     let g_past = get_metric(OLD, address, METRIC);
     let k_past = get_metric(OLD, address, MOMENT);
@@ -956,7 +965,7 @@ fn phase3(@builtin(global_invocation_id) coords: vec3<u32>) {
 @compute @workgroup_size(4, 4, 4)
 fn phase4(@builtin(global_invocation_id) coords: vec3<u32>) {
     let address = check_idx(coords);
-    if ( address<0 ) { return; }
+    if (address==0xFFFFFFFFu) { return; }
 
     //var sponge_factor = 1.0;
     //let sponge_len = 4u;
@@ -1054,7 +1063,7 @@ fn phase4(@builtin(global_invocation_id) coords: vec3<u32>) {
 fn phase5(@builtin(global_invocation_id) id: vec3<u32>) {
     // Határellenőrzés a te check_idx függvényeddel
     let address = check_idx(id);
-    if (address < 0) { return; }
+    if (address==0xFFFFFFFFu) { return; }
     let k_past = get_metric(NEW, address, MOMENT);
     
     let adr_x_p = next(address, 1, 0, 0);
@@ -1124,6 +1133,15 @@ fn phase5(@builtin(global_invocation_id) id: vec3<u32>) {
     for (var s = 20; s < 52; s = s + 1) {
         buff_old[address].a[s] = buff_new[address].a[s];
     }
+
+    // A 0..44 csatornákat ellenőrizzük túlcsordulásra (az E és B mezők nélkül)
+    for (var s = 0u; s < 44u; s = s + 1u) {
+        if( isInfNan(buff_old[address].a[s]) ) {
+            atomicMax(&dims.err1, 1u);
+            return;
+        }
+    }
+
 }
 /////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
